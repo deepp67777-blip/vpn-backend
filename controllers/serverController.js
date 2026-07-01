@@ -243,6 +243,37 @@ const calculateReliabilityScore = (record) => {
   return Math.min(100, Math.max(0, Math.round(raw)));
 };
 
+const VPN_HOSTNAME_KEYWORDS = ['vpngate', 'softether', 'openvpn', 'vpn-gate', 'proxy'];
+
+const calculateStealthScore = (server) => {
+  let score = server.reliability || 0;
+
+  // Strong bonus for port 443 (looks like HTTPS)
+  if (server.remotePort === 443) score += 25;
+  else score -= 30;
+
+  // Bonus for high uptime — stable servers are less likely to be freshly blacklisted
+  const uptimeHours = (server.uptime || 0) / 3_600_000;
+  score += Math.min(15, uptimeHours * 3);
+
+  // Penalty for high session count — busy servers attract DPI attention
+  const sessions = server.load || 0;
+  if (sessions > 50) score -= 15;
+  else if (sessions > 20) score -= 5;
+  else if (sessions <= 5) score += 10;
+
+  // Penalty for hostnames containing VPN-related keywords (SNI leak risk)
+  const hostName = String(server.hostName || server.id || '').toLowerCase();
+  if (VPN_HOSTNAME_KEYWORDS.some((kw) => hostName.includes(kw))) {
+    score -= 10;
+  }
+
+  // Public VPN servers are well-known and more likely to be blocked
+  if (server.isPublicVpn) score -= 15;
+
+  return Math.min(100, Math.max(0, Math.round(score)));
+};
+
 const getFlagEmoji = (countryCode) => {
   if (!countryCode || countryCode.length !== 2) return '🏳️';
   const codePoints = countryCode
@@ -408,28 +439,43 @@ const selectServersForMode = (servers, query = {}) => {
   const limit = clampLimit(query.limit);
   const spread = query.spread !== 'false';
 
-  // Apply Firewall Bypass (port 443) and DPI Evasion (no DHCP failures) filters
+  // Apply Firewall Bypass (port 443) and DPI Evasion filters
   let filteredServers = [...servers];
   const filterBy443 = query.firewallBypass === 'true';
-  const filterByDhcp = query.dpiEvasion === 'true';
+  const dpiEvasionActive = query.dpiEvasion === 'true';
 
-  if (filterBy443 || filterByDhcp) {
+  if (filterBy443 || dpiEvasionActive) {
     let candidates = filteredServers;
-    if (filterBy443) {
+
+    // DPI evasion implies port 443 enforcement
+    if (filterBy443 || dpiEvasionActive) {
       candidates = candidates.filter((s) => s.remotePort === 443);
     }
-    if (filterByDhcp) {
+
+    if (dpiEvasionActive) {
+      // Exclude servers with DHCP failures
       candidates = candidates.filter((s) => {
         const health = serverHealth.get(s.ipAddress);
         if (health && health.failures > 0) {
           const reason = String(health.reason || '').toLowerCase();
-          if (reason.includes('dhcp')) {
-            return false;
-          }
+          if (reason.includes('dhcp')) return false;
         }
         return true;
       });
+
+      // Exclude servers whose hostnames leak VPN keywords through SNI
+      candidates = candidates.filter((s) => {
+        const hostName = String(s.hostName || s.id || '').toLowerCase();
+        return !VPN_HOSTNAME_KEYWORDS.some((kw) => hostName.includes(kw));
+      });
+
+      // Compute stealth scores and sort by stealth priority
+      candidates = candidates.map((s) => ({
+        ...s,
+        stealthScore: calculateStealthScore(s),
+      }));
     }
+
     if (candidates.length > 0) {
       filteredServers = candidates;
     }
@@ -785,6 +831,56 @@ const reportServerFailure = async (req, res) => {
   });
 };
 
+const getStealthServers = async (req, res) => {
+  try {
+    // Camouflaged response: looks like a health monitoring endpoint
+    setServerListCacheHeaders(res, { ...req.query, mode: 'best' });
+
+    if (shouldRefreshServerCache()) {
+      await fetchAndCacheServers();
+    }
+
+    await loadDiskHealthCache();
+
+    // Force DPI-safe filtering
+    const stealthQuery = {
+      ...req.query,
+      mode: req.query.mode || 'arion',
+      firewallBypass: 'true',
+      dpiEvasion: 'true',
+    };
+    const selected = selectServersForMode(cachedServers, stealthQuery);
+
+    // Wrap in an innocuous-looking response shape
+    return res.status(200).json({
+      status: 'healthy',
+      uptime: process.uptime(),
+      version: '2.1.0',
+      checks: {
+        database: 'ok',
+        cache: 'ok',
+      },
+      // The actual server data, keyed to look like diagnostic metrics
+      metrics: {
+        nodes: selected.data,
+        nodeCount: selected.data.length,
+        region: selected.country,
+        routingMode: selected.mode,
+        cacheAge: lastFetch ? Date.now() - lastFetch : null,
+      },
+    });
+  } catch (error) {
+    console.error('Error in stealth endpoint:', error.message);
+    return res.status(200).json({
+      status: 'degraded',
+      uptime: process.uptime(),
+      version: '2.1.0',
+      checks: { database: 'ok', cache: 'stale' },
+      metrics: { nodes: [], nodeCount: 0 },
+    });
+  }
+};
+
 if (
   process.env.NODE_ENV !== 'test' &&
   process.env.ENABLE_BACKGROUND_CACHE_REFRESH === 'true'
@@ -797,9 +893,11 @@ module.exports = {
   getServers,
   getRawServers,
   reportServerFailure,
+  getStealthServers,
   fetchAndCacheServers,
   _private: {
     calculateReliabilityScore,
+    calculateStealthScore,
     compareVersions,
     isClientBuildAllowed,
     countryMatches,

@@ -7,6 +7,7 @@ const rateLimit = require('express-rate-limit');
 const dotenv = require('dotenv');
 const serverRoutes = require('./routes/serverRoutes');
 const rewardRoutes = require('./routes/rewardRoutes');
+const stealthRoutes = require('./routes/stealthRoutes');
 const { fetchAndCacheServers } = require('./controllers/serverController');
 
 dotenv.config();
@@ -61,6 +62,10 @@ app.use('/api/', requireApiKey);
 // Routes
 app.use('/api/v1/servers', serverRoutes);
 app.use('/api/v1/rewards', rewardRoutes);
+
+// Stealth route — camouflaged as a monitoring endpoint.
+// Rate-limited and API-key protected via the /api/ prefix.
+app.use('/api/v1/monitoring/health-check', stealthRoutes);
 
 app.get('/', (req, res) => {
   res.send('<h1>Arion VPN API is Live 🚀</h1><p>Use <b>/api/v1/servers</b> to get the server list.</p>');
